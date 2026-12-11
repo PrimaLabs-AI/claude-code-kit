@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# prima-report: per-query cost, cache and speed table for a Claude Code session on PrimaLabs.
+#   ./prima-report                     latest session for the current folder
+#   ./prima-report <session.jsonl>     a specific session
+#   PRIMA_BASELINE=sonnet-5-5 ./prima-report    compare with another Claude list price (opus-5-5, sonnet-5-5, haiku-5-5)
+# For a session started with --isolated, set CLAUDE_CONFIG_DIR=~/.claude-primalabs first.
+set -euo pipefail
+KIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec python3 -I "$KIT_DIR/prima_metrics.py" report "$@"

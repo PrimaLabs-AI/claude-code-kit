@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# prima-claude: start Claude Code on PrimaLabs models, with a live cost and cache status line.
+#
+#   ./prima-claude                 Kimi-K3.1-Pro-fast (default)
+#   ./prima-claude deepseek        DeepSeek-V4.1-Flash-1017
+#   ./prima-claude <model-id>      any model from /v1/models
+#   ./prima-claude --check         test the key and model, then exit
+#   ./prima-claude --isolated      use a separate Claude Code profile (no plugins, MCP servers or history from your normal setup)
+#   ./prima-claude kimi -- -p "hi" anything after -- goes to claude
+#
+# The key comes from PRIMALABS_API_KEY, or from the macOS Keychain item "primalabs-api-key".
+# The key is passed to Claude Code in this process only. It is never written to a file.
+set -euo pipefail
+
+BASE_URL="${PRIMA_BASE_URL:-https://api.primalabs.ai}"
+KIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CACHE_DIR="${PRIMA_CACHE_DIR:-$HOME/.cache/primalabs}"
+DEFAULT_MODEL="primalabs-ai/Kimi-K3.1-Pro-fast"
+SMALL_MODEL="primalabs-ai/DeepSeek-V4.1-Flash-1017"
+
+usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; }
+
+MODEL="$DEFAULT_MODEL"; CHECK_ONLY=0; ISOLATED=0; PASS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --check) CHECK_ONLY=1 ;;
+    --isolated) ISOLATED=1 ;;
+    --) shift; PASS=("$@"); break ;;
+    kimi) MODEL="primalabs-ai/Kimi-K3.1-Pro-fast" ;;
+    deepseek) MODEL="primalabs-ai/DeepSeek-V4.1-Flash-1017" ;;
+    -*) echo "Unknown option: $1" >&2; usage; exit 2 ;;
+    */*) MODEL="$1" ;;
+    *) MODEL="primalabs-ai/$1" ;;
+  esac
+  shift
+done
+
+for tool in curl python3 claude; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "Missing: $tool. Install it first (claude: npm install -g @anthropic-ai/claude-code)." >&2; exit 1; }
+done
+
+# 1. Key
+KEY="${PRIMALABS_API_KEY:-}"
+if [ -z "$KEY" ] && command -v security >/dev/null 2>&1; then
+  KEY="$(security find-generic-password -a "$USER" -s primalabs-api-key -w 2>/dev/null || true)"
+fi
+if [ -z "$KEY" ]; then
+  echo "No PrimaLabs API key found." >&2
+  echo "Load it for this terminal:  read -rs \"PRIMALABS_API_KEY?PrimaLabs API key: \"; export PRIMALABS_API_KEY; echo" >&2
+  echo "Or store it in Keychain:    security add-generic-password -a \"\$USER\" -s primalabs-api-key -w" >&2
+  exit 1
+fi
+
+# 2. Model list and prices (cached for the status line)
+mkdir -p "$CACHE_DIR"; chmod 700 "$CACHE_DIR"
+TMP="$CACHE_DIR/models.json.tmp"
+CODE="$(curl -sS -o "$TMP" -w '%{http_code}' "$BASE_URL/v1/models" -H "Authorization: Bearer $KEY" || echo 000)"
+if [ "$CODE" = "200" ]; then
+  mv "$TMP" "$CACHE_DIR/models.json"
+elif [ "$CODE" = "401" ]; then
+  rm -f "$TMP"; echo "PrimaLabs rejected the key (401). Check it, or create a new one at dashboard.primalabs.ai." >&2; exit 1
+else
+  rm -f "$TMP"
+  [ -f "$CACHE_DIR/models.json" ] || { echo "Could not reach $BASE_URL/v1/models (HTTP $CODE)." >&2; exit 1; }
+  echo "Warning: could not refresh the model list (HTTP $CODE); using the cached one." >&2
+fi
+python3 -I - "$CACHE_DIR/models.json" "$MODEL" <<'PY' || exit 1
+import json, sys
+ids = [m["id"] for m in json.load(open(sys.argv[1])).get("data", [])]
+if sys.argv[2] not in ids:
+    print(f"Model {sys.argv[2]} is not in /v1/models for this key. Available:", file=sys.stderr)
+    for i in ids: print("  " + i, file=sys.stderr)
+    sys.exit(1)
+PY
+
+# 3. Smoke test in the format Claude Code uses
+RESP="$(curl -sS "$BASE_URL/v1/messages" -H "Authorization: Bearer $KEY" -H "anthropic-version: 2023-06-01" \
+  -H "content-type: application/json" \
+  -d "{\"model\":\"$MODEL\",\"max_tokens\":300,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with one word: ready\"}]}" || true)"
+if ! printf '%s' "$RESP" | python3 -I -c 'import json,sys; r=json.load(sys.stdin); sys.exit(0 if r.get("type")=="message" else 1)' 2>/dev/null; then
+  echo "Test request to $MODEL failed:" >&2; printf '%s\n' "$RESP" | head -c 600 >&2; echo >&2
+  echo "Try another model, e.g. ./prima-claude deepseek" >&2
+  exit 1
+fi
+echo "PrimaLabs key OK, $MODEL answers on /v1/messages."
+[ "$CHECK_ONLY" = 1 ] && exit 0
+
+# 4. Per-launch settings: status line only. No key in this file.
+SETTINGS="$CACHE_DIR/claude-settings.json"
+python3 -I - "$SETTINGS" "$KIT_DIR/prima_metrics.py" <<'PY'
+import json, shlex, sys
+json.dump({"statusLine": {"type": "command",
+                          "command": "python3 -I " + shlex.quote(sys.argv[2]) + " statusline",
+                          "padding": 0}},
+          open(sys.argv[1], "w"), indent=2)
+PY
+
+# 5. Launch. Environment only for this process; your normal Claude Code setup is untouched.
+unset ANTHROPIC_API_KEY
+export ANTHROPIC_BASE_URL="$BASE_URL"
+export ANTHROPIC_AUTH_TOKEN="$KEY"
+export ANTHROPIC_MODEL="$MODEL"
+# Map every /model slot to a PrimaLabs model, with readable names, so no slot points at a Claude model.
+for SLOT in OPUS SONNET FABLE; do
+  export "ANTHROPIC_DEFAULT_${SLOT}_MODEL=$MODEL"
+  export "ANTHROPIC_DEFAULT_${SLOT}_MODEL_NAME=${MODEL#*/} (PrimaLabs)"
+done
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="$SMALL_MODEL"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME="${SMALL_MODEL#*/} (PrimaLabs)"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION="Lowest cost; quick edits and background tasks"
+export CLAUDE_CODE_SUBAGENT_MODEL="$MODEL"
+# Strip pre-release Anthropic beta headers and fields a third-party gateway may reject. PRIMA_KEEP_BETAS=1 keeps them.
+[ "${PRIMA_KEEP_BETAS:-0}" = 1 ] || export CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1
+[ "$ISOLATED" = 1 ] && export CLAUDE_CONFIG_DIR="$HOME/.claude-primalabs"
+unset KEY PRIMALABS_API_KEY
+
+echo "Starting Claude Code on $MODEL. After the session: $KIT_DIR/prima-report"
+exec claude --settings "$SETTINGS" ${PASS[@]+"${PASS[@]}"}
